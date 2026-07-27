@@ -37,19 +37,32 @@ notified_movies = set()          # Prevents alert spam
 
 # --- 3. SCRAPING FUNCTIONS ---
 async def fetch_movie_list(url):
-    """General function to scrape movie titles from a given Star Cineplex URL."""
+    """Optimized scraper that blocks heavy images/videos to load extremely fast."""
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True, 
             args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
         )
-        page = await browser.new_page()
+        context = await browser.new_context()
+        
+        # SPEED HACK: Block images, fonts, css, and media from loading
+        await context.route("**/*", lambda route: route.abort() 
+            if route.request.resource_type in ["image", "media", "font", "stylesheet"] 
+            else route.continue_()
+        )
+        
+        page = await context.new_page()
         movies = []
         try:
-            await page.goto(url, timeout=60000)
-            await page.wait_for_load_state("networkidle")
+            # wait_until="domcontentloaded" is much faster than "networkidle"
+            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
             
-            # Grabbing typical heading classes for movies
+            # Wait for at least one heading to appear before scraping (max 10 seconds)
+            try:
+                await page.wait_for_selector("h3, h4, .movie-title, .movie-name", timeout=10000)
+            except:
+                pass 
+            
             elements = await page.locator("h3, h4, .movie-title, .movie-name").all_inner_texts()
             movies = list(set([e.strip() for e in elements if len(e.strip()) > 2]))
         except Exception as e:
@@ -59,20 +72,28 @@ async def fetch_movie_list(url):
         return movies
 
 async def check_movie_live(target_movie):
-    """Checks if a specific movie has active showtimes."""
+    """Optimized checker that blocks heavy assets."""
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True, 
             args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
         )
-        page = await browser.new_page()
+        context = await browser.new_context()
+        await context.route("**/*", lambda route: route.abort() 
+            if route.request.resource_type in ["image", "media", "font", "stylesheet"] 
+            else route.continue_()
+        )
+        
+        page = await context.new_page()
         found = False
         
         try:
-            await page.goto("https://www.cineplexbd.com/show-time", timeout=60000)
-            await page.wait_for_load_state("networkidle")
-            content = await page.content()
+            await page.goto("https://www.cineplexbd.com/show-time", wait_until="domcontentloaded", timeout=60000)
             
+            # Brief wait to let javascript render movie titles
+            await page.wait_for_timeout(3000)
+            
+            content = await page.content()
             if target_movie.lower() in content.lower():
                 found = True
         except Exception as e:
