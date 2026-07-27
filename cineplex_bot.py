@@ -37,31 +37,34 @@ notified_movies = set()          # Prevents alert spam
 
 # --- 3. SCRAPING FUNCTIONS ---
 async def fetch_movie_list(url):
-    """Optimized scraper that blocks heavy images/videos to load extremely fast."""
+    """Scraper fixed to properly wait for React/JavaScript to load the movie data."""
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True, 
             args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
         )
-        context = await browser.new_context()
-        
-        # SPEED HACK: Block images, fonts, css, and media from loading
-        await context.route("**/*", lambda route: route.abort() 
-            if route.request.resource_type in ["image", "media", "font", "stylesheet"] 
-            else route.continue_()
+        context = await browser.new_context(
+            # Adding a standard user agent helps prevent being blocked by security checks
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         )
+        
+        async def route_interceptor(route):
+            # We still block heavy images to save memory, but allow scripts (JS) to run
+            if route.request.resource_type in ["image", "media", "font"]:
+                await route.abort()
+            else:
+                await route.continue_()
+                
+        await context.route("**/*", route_interceptor)
         
         page = await context.new_page()
         movies = []
         try:
-            # wait_until="domcontentloaded" is much faster than "networkidle"
-            await page.goto(url, wait_until="domcontentloaded", timeout=60000)
+            # CHANGED: "networkidle" ensures the bot waits until all React API data is loaded
+            await page.goto(url, wait_until="networkidle", timeout=60000)
             
-            # Wait for at least one heading to appear before scraping (max 10 seconds)
-            try:
-                await page.wait_for_selector("h3, h4, .movie-title, .movie-name", timeout=10000)
-            except:
-                pass 
+            # Wait specifically for the text to populate on the page
+            await page.wait_for_timeout(3000) 
             
             elements = await page.locator("h3, h4, .movie-title, .movie-name").all_inner_texts()
             movies = list(set([e.strip() for e in elements if len(e.strip()) > 2]))
@@ -71,26 +74,32 @@ async def fetch_movie_list(url):
         await browser.close()
         return movies
 
+
 async def check_movie_live(target_movie):
-    """Optimized checker that blocks heavy assets."""
+    """Checker fixed to properly wait for React/JavaScript."""
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True, 
             args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
         )
-        context = await browser.new_context()
-        await context.route("**/*", lambda route: route.abort() 
-            if route.request.resource_type in ["image", "media", "font", "stylesheet"] 
-            else route.continue_()
+        context = await browser.new_context(
+            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
         )
+        
+        async def route_interceptor(route):
+            if route.request.resource_type in ["image", "media", "font"]:
+                await route.abort()
+            else:
+                await route.continue_()
+                
+        await context.route("**/*", route_interceptor)
         
         page = await context.new_page()
         found = False
         
         try:
-            await page.goto("https://www.cineplexbd.com/show-time", wait_until="domcontentloaded", timeout=60000)
-            
-            # Brief wait to let javascript render movie titles
+            # CHANGED to networkidle
+            await page.goto("https://www.cineplexbd.com/show-time", wait_until="networkidle", timeout=60000)
             await page.wait_for_timeout(3000)
             
             content = await page.content()
@@ -101,7 +110,6 @@ async def check_movie_live(target_movie):
             
         await browser.close()
         return found
-
 # --- 4. DISCORD SLASH COMMANDS ---
 @bot.event
 async def on_ready():
