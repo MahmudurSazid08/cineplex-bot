@@ -153,5 +153,10 @@ async def live_tracker():
             f"Book instantly: https://ticket.cineplexbd.com/"
         )
 
-keep_alive()
-client.run(DISCORD_TOKEN)
+# --- START THE BOT WITH SAFETY CHECKS ---
+if __name__ == "__main__":
+    if not DISCORD_TOKEN:
+        print("❌ ERROR: DISCORD_TOKEN environment variable is missing!")
+    else:
+        keep_alive()
+        client.run(DISCORD_TOKEN)
