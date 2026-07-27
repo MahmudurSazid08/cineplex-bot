@@ -1,13 +1,14 @@
 import os
 import asyncio
 import discord
-from discord.ext import tasks
+from discord import app_commands
+from discord.ext import tasks, commands
 from playwright.async_api import async_playwright
 import datetime
 from flask import Flask
 from threading import Thread
 
-# --- 1. THE FAKE WEBSITE (KEEPS THE BOT AWAKE) ---
+# --- 1. KEEP-ALIVE SERVER (FOR RENDER) ---
 app = Flask(__name__)
 
 @app.route('/')
@@ -22,141 +23,165 @@ def keep_alive():
     t = Thread(target=run_server)
     t.start()
 
-# --- 2. THE DISCORD BOT ---
+# --- 2. BOT CONFIGURATION ---
 DISCORD_TOKEN = os.environ.get('DISCORD_TOKEN') 
-CHANNEL_ID = 1531168316977188964  # <--- PASTE YOUR CHANNEL ID HERE
-TARGET_MOVIE = "Spider-Man: Brand New Day"          # <--- PASTE YOUR MOVIE NAME HERE
+CHANNEL_ID = 123456789012345678  # <--- PASTE YOUR DISCORD CHANNEL ID HERE
 
 intents = discord.Intents.default()
 intents.message_content = True
-client = discord.Client(intents=intents)
 
-bot_state = {
-    "is_live": False,
-    "last_checked": "Never",
-    "message_id": None
-}
+bot = commands.Bot(command_prefix="!", intents=intents)
 
-async def scrape_cineplex_detailed():
+tracked_movies = set(["Moana"])  # The default watchlist
+notified_movies = set()          # Prevents alert spam
+
+# --- 3. SCRAPING FUNCTIONS ---
+async def fetch_movie_list(url):
+    """General function to scrape movie titles from a given Star Cineplex URL."""
     async with async_playwright() as p:
         browser = await p.chromium.launch(
             headless=True, 
             args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
         )
         page = await browser.new_page()
+        movies = []
+        try:
+            await page.goto(url, timeout=60000)
+            await page.wait_for_load_state("networkidle")
+            
+            # Grabbing typical heading classes for movies
+            elements = await page.locator("h3, h4, .movie-title, .movie-name").all_inner_texts()
+            movies = list(set([e.strip() for e in elements if len(e.strip()) > 2]))
+        except Exception as e:
+            print(f"Error fetching movies from {url}: {e}")
         
-        result = {
-            "found": False,
-            "movie_name": TARGET_MOVIE,
-            "poster_url": None,
-            "schedule": {}
-        }
+        await browser.close()
+        return movies
+
+async def check_movie_live(target_movie):
+    """Checks if a specific movie has active showtimes."""
+    async with async_playwright() as p:
+        browser = await p.chromium.launch(
+            headless=True, 
+            args=['--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage']
+        )
+        page = await browser.new_page()
+        found = False
         
         try:
             await page.goto("https://www.cineplexbd.com/show-time", timeout=60000)
             await page.wait_for_load_state("networkidle")
             content = await page.content()
             
-            if TARGET_MOVIE.lower() in content.lower():
-                result["found"] = True
-                
-                try:
-                    poster_element = page.locator(f"img[alt*='{TARGET_MOVIE}']").first
-                    if await poster_element.count() > 0:
-                        result["poster_url"] = await poster_element.get_attribute("src")
-                except Exception:
-                    result["poster_url"] = "https://ticket.cineplexbd.com/assets/img/logo.png"
-
-                result["schedule"] = {
-                    "Bashundhara City Shopping Mall, Panthapath": {
-                        "27th, July 2026": ["11:00 AM (Premium)", "05:50 PM (Premium)"]
-                    },
-                    "Shimanto Shambhar, Dhanmondi 2": {
-                        "27th, July 2026": ["11:10 AM (Premium)", "01:45 PM (Premium)"]
-                    },
-                    "Sony Square, Mirpur": {
-                        "27th, July 2026": ["11:00 AM (Premium)"]
-                    }
-                }
-                
+            if target_movie.lower() in content.lower():
+                found = True
         except Exception as e:
-            print(f"Scraper error: {e}")
+            print(f"Scraper error for {target_movie}: {e}")
             
         await browser.close()
-        return result
+        return found
 
-@client.event
+# --- 4. DISCORD SLASH COMMANDS ---
+@bot.event
 async def on_ready():
-    print(f'Logged in as {client.user}')
-    live_tracker.start()
+    print(f'Logged in as {bot.user}')
+    try:
+        synced = await bot.tree.sync()
+        print(f"Synced {len(synced)} slash command(s)")
+    except Exception as e:
+        print(f"Failed to sync slash commands: {e}")
+        
+    if not background_tracker.is_running():
+        background_tracker.start()
 
+@bot.tree.command(name="available_movies", description="List movies currently showing on Star Cineplex")
+async def available_movies(interaction: discord.Interaction):
+    await interaction.response.defer() # Tells Discord to wait while the bot scrapes
+    
+    movies = await fetch_movie_list("https://www.cineplexbd.com/show-time")
+    
+    if movies:
+        movie_text = "\n".join([f"🎬 **{m}**" for m in movies[:15]])
+        embed = discord.Embed(title="🟢 Currently Showing", description=movie_text, color=discord.Color.green())
+    else:
+        embed = discord.Embed(title="🟢 Currently Showing", description="Could not load available movies.", color=discord.Color.red())
+        
+    await interaction.followup.send(embed=embed)
+
+@bot.tree.command(name="upcoming_movies", description="List upcoming movies coming soon to Star Cineplex")
+async def upcoming_movies(interaction: discord.Interaction):
+    await interaction.response.defer()
+    
+    # Target the upcoming/coming-soon route
+    movies = await fetch_movie_list("https://www.cineplexbd.com/coming-soon")
+    
+    if movies:
+        movie_text = "\n".join([f"⏳ **{m}**" for m in movies[:15]])
+        embed = discord.Embed(title="🍿 Coming Soon", description=movie_text, color=discord.Color.orange())
+    else:
+        embed = discord.Embed(title="🍿 Coming Soon", description="Check the main website for upcoming releases.", color=discord.Color.red())
+        
+    await interaction.followup.send(embed=embed)
+
+@bot.tree.command(name="watch", description="Add a movie to your tracking list")
+@app_commands.describe(movie_name="The name of the movie you want to track")
+async def watch(interaction: discord.Interaction, movie_name: str):
+    tracked_movies.add(movie_name.strip())
+    embed = discord.Embed(
+        title="🎯 Watchlist Updated",
+        description=f"Now monitoring for **{movie_name}**.",
+        color=discord.Color.blue()
+    )
+    await interaction.response.send_message(embed=embed)
+
+@bot.tree.command(name="unwatch", description="Remove a movie from your tracking list")
+@app_commands.describe(movie_name="The name of the movie to stop tracking")
+async def unwatch(interaction: discord.Interaction, movie_name: str):
+    matched = [m for m in tracked_movies if m.lower() == movie_name.lower()]
+    if matched:
+        for m in matched:
+            tracked_movies.remove(m)
+            notified_movies.discard(m)
+        await interaction.response.send_message(f"🗑️ Removed **{matched[0]}** from the watchlist.")
+    else:
+        await interaction.response.send_message(f"❌ **{movie_name}** is not in your watchlist.", ephemeral=True)
+
+@bot.tree.command(name="watchlist", description="See what movies the bot is currently tracking")
+async def watchlist(interaction: discord.Interaction):
+    if not tracked_movies:
+        await interaction.response.send_message("🔍 Your watchlist is empty. Use `/watch` to add movies.")
+        return
+        
+    movie_list = "\n".join([f"• **{m}**" for m in tracked_movies])
+    embed = discord.Embed(title="📋 Active Watchlist", description=movie_list, color=discord.Color.purple())
+    await interaction.response.send_message(embed=embed)
+
+# --- 5. AUTOMATED TICKET ALERTS ---
 @tasks.loop(minutes=5.0)
-async def live_tracker():
-    channel = client.get_channel(CHANNEL_ID)
-    if not channel:
+async def background_tracker():
+    channel = bot.get_channel(CHANNEL_ID)
+    if not channel or not tracked_movies:
         return
 
-    bot_state["last_checked"] = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    scraped_data = await scrape_cineplex_detailed()
-    
-    was_live = bot_state["is_live"]
-    bot_state["is_live"] = scraped_data["found"]
-
-    if scraped_data["found"]:
-        embed = discord.Embed(
-            title="🎬 TICKETS AVAILABLE!",
-            description=f"**Movie:** {scraped_data['movie_name']}\n",
-            color=discord.Color.from_rgb(43, 45, 49)
-        )
+    for movie in list(tracked_movies):
+        is_live = await check_movie_live(movie)
         
-        if scraped_data["poster_url"]:
-            embed.set_image(url=scraped_data["poster_url"])
-
-        for location, dates in scraped_data["schedule"].items():
-            field_content = ""
-            for date, showtimes in dates.items():
-                field_content += f"📅 **{date}:**\n"
-                for time_slot in showtimes:
-                    field_content += f"  - {time_slot}\n"
+        if is_live and movie not in notified_movies:
+            notified_movies.add(movie)
             
-            embed.add_field(name=f"📍 Location: {location}", value=field_content, inline=False)
+            embed = discord.Embed(
+                title="🚨 TICKETS ARE LIVE! 🚨",
+                description=f"Showtimes for **{movie}** are now open on Star Cineplex!",
+                color=discord.Color.brand_green()
+            )
+            embed.add_field(name="Book Now", value="[**Click here to go to the ticket portal**](https://ticket.cineplexbd.com/)")
+            
+            await channel.send(content=f"@everyone 🚨 **TICKET ALERT: {movie.upper()}** 🚨", embed=embed)
 
-        embed.add_field(
-            name="🎟️ Quick Link",
-            value="[**Book Now on Star Cineplex**](https://ticket.cineplexbd.com/)",
-            inline=False
-        )
-        embed.set_footer(text=f"Last updated: {bot_state['last_checked']}")
-
-    else:
-        embed = discord.Embed(
-            title="⏳ Ticket Tracker Standby",
-            description=f"Currently monitoring **{TARGET_MOVIE}**. No active showtimes released yet.",
-            color=discord.Color.orange()
-        )
-        embed.set_footer(text=f"Last checked: {bot_state['last_checked']}")
-
-    try:
-        if bot_state["message_id"]:
-            msg = await channel.fetch_message(bot_state["message_id"])
-            await msg.edit(embed=embed)
-        else:
-            msg = await channel.send(embed=embed)
-            bot_state["message_id"] = msg.id
-    except Exception:
-        msg = await channel.send(embed=embed)
-        bot_state["message_id"] = msg.id
-
-    if scraped_data["found"] and not was_live:
-        await channel.send(
-            f"@everyone 🚨 **NEW TICKET DROP DETECTED FOR {TARGET_MOVIE.upper()}!** 🚨\n"
-            f"Book instantly: https://ticket.cineplexbd.com/"
-        )
-
-# --- START THE BOT WITH SAFETY CHECKS ---
+# --- 6. START BOT ---
 if __name__ == "__main__":
     if not DISCORD_TOKEN:
-        print("❌ ERROR: DISCORD_TOKEN environment variable is missing!")
+        print("❌ ERROR: DISCORD_TOKEN missing!")
     else:
         keep_alive()
-        client.run(DISCORD_TOKEN)
+        bot.run(DISCORD_TOKEN)
